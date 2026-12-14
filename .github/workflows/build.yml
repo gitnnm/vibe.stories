@@ -1,0 +1,113 @@
+name: Build Vibe Stories IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_path:
+        description: 'Path to the source ZIP in the repository'
+        required: true
+        default: 'Vibe-Stories-source.zip'
+  push:
+    branches:
+      - main
+    paths:
+      - 'Vibe-Stories-source.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build unsigned iOS IPA
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Locate and extract source ZIP
+        id: extract
+        shell: bash
+        env:
+          ARCHIVE_PATH: ${{ inputs.archive_path || 'Vibe-Stories-source.zip' }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f "$ARCHIVE_PATH" ]]; then
+            echo "Source archive not found: $ARCHIVE_PATH" >&2
+            echo "Place Vibe-Stories-source.zip in the repository root, or set archive_path in Run workflow." >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/vibe-stories-source"
+          /usr/bin/ditto -x -k "$GITHUB_WORKSPACE/$ARCHIVE_PATH" "$RUNNER_TEMP/vibe-stories-source"
+
+          PROJECT_SPEC="$(find "$RUNNER_TEMP/vibe-stories-source" -name project.yml -type f -print -quit)"
+          if [[ -z "$PROJECT_SPEC" ]]; then
+            echo "project.yml was not found inside the ZIP archive." >&2
+            exit 1
+          fi
+
+          SOURCE_DIR="$(dirname "$PROJECT_SPEC")"
+          echo "source_dir=$SOURCE_DIR" >> "$GITHUB_OUTPUT"
+          echo "Source project: $SOURCE_DIR"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        shell: bash
+        env:
+          SOURCE_DIR: ${{ steps.extract.outputs.source_dir }}
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+          xcodegen generate --spec project.yml
+
+      - name: Build unsigned app
+        shell: bash
+        env:
+          SOURCE_DIR: ${{ steps.extract.outputs.source_dir }}
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+          xcodebuild \
+            -project VibeStories.xcodeproj \
+            -scheme VibeStories \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY='' \
+            build
+
+      - name: Package IPA
+        shell: bash
+        env:
+          SOURCE_DIR: ${{ steps.extract.outputs.source_dir }}
+        run: |
+          set -euo pipefail
+          APP_PATH="$SOURCE_DIR/build/Build/Products/Release-iphoneos/Vibe Stories.app"
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "Built .app not found at: $APP_PATH" >&2
+            exit 1
+          fi
+
+          rm -rf "$GITHUB_WORKSPACE/Payload"
+          mkdir -p "$GITHUB_WORKSPACE/Payload"
+          ditto "$APP_PATH" "$GITHUB_WORKSPACE/Payload/Vibe Stories.app"
+          cd "$GITHUB_WORKSPACE"
+          /usr/bin/zip -qry Vibe-Stories-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vibe-Stories-unsigned-IPA
+          path: Vibe-Stories-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
